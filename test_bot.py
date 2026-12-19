@@ -197,10 +197,13 @@ def _gated_message():
 @patch.object(bot, "trusted_users", set())
 def test_gate_removes_post_from_low_activity_user():
     message = _gated_message()
+    message.channel.mention = "<#9>"
     forward = AsyncMock(return_value=True)
+    mod_channel = SimpleNamespace(send=AsyncMock())
     with patch.object(bot, "count_user_messages", AsyncMock(return_value=bot.MIN_MESSAGES)), \
-            patch.object(bot, "forward_to", forward):
+            patch.object(bot, "forward_to", forward), patch.object(bot.bot, "get_channel", return_value=mod_channel):
         assert asyncio.run(bot.gate_low_activity_post(message)) is True
+    assert "without the required message threshold" in mod_channel.send.await_args.args[0]
     forward.assert_awaited_once()
     message.delete.assert_awaited_once()
     assert "<@123>" in message.channel.send.await_args.args[0]

@@ -460,6 +460,16 @@ async def gate_low_activity_post(message):
         trusted_users.add(message.author.id)
         return False
 
+    mod_channel = bot.get_channel(config["mod_channel_id"])
+    if mod_channel:  # forward_to logs a missing channel
+        try:
+            await mod_channel.send(
+                f"{message.author.mention} posted recruitment in {message.channel.mention} without the required "
+                f"message threshold ({count} messages, needs more than {MIN_MESSAGES}). The bot deleted this post:",
+                allowed_mentions=discord.AllowedMentions.none(),  # name the user; do not ping them
+            )
+        except discord.HTTPException:
+            log.exception("Could not explain the gated post from %s in the Mod channel", message.author)
     if not await forward_to(message, config["mod_channel_id"], "Mod"):
         log.warning("Could not forward the gated post from %s to the Mod channel", message.author)
     try:
