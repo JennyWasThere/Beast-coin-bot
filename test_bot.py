@@ -188,6 +188,51 @@ def test_leaves_only_other_servers():
     other.leave.assert_awaited_once()
 
 
+def _gated_message():
+    author = SimpleNamespace(id=123, mention="<@123>")
+    channel = SimpleNamespace(send=AsyncMock())
+    return SimpleNamespace(author=author, channel=channel, guild=SimpleNamespace(id=1), delete=AsyncMock())
+
+
+@patch.object(bot, "trusted_users", set())
+def test_gate_removes_post_from_low_activity_user():
+    message = _gated_message()
+    forward = AsyncMock(return_value=True)
+    with patch.object(bot, "count_user_messages", AsyncMock(return_value=bot.MIN_MESSAGES)), \
+            patch.object(bot, "forward_to", forward):
+        assert asyncio.run(bot.gate_low_activity_post(message)) is True
+    forward.assert_awaited_once()
+    message.delete.assert_awaited_once()
+    assert "<@123>" in message.channel.send.await_args.args[0]
+
+
+@patch.object(bot, "trusted_users", set())
+def test_gate_trusts_active_user_and_skips_next_search():
+    message = _gated_message()
+    count = AsyncMock(return_value=bot.MIN_MESSAGES + 1)
+    with patch.object(bot, "count_user_messages", count):
+        assert asyncio.run(bot.gate_low_activity_post(message)) is False
+        assert asyncio.run(bot.gate_low_activity_post(message)) is False
+    count.assert_awaited_once()  # the second post uses the trusted set
+    message.delete.assert_not_awaited()
+
+
+@patch.object(bot, "trusted_users", set())
+def test_gate_keeps_post_when_count_unknown():
+    message = _gated_message()
+    with patch.object(bot, "count_user_messages", AsyncMock(return_value=None)):
+        assert asyncio.run(bot.gate_low_activity_post(message)) is False
+    message.delete.assert_not_awaited()
+
+
+def test_load_state_rejects_bad_gated_channels():
+    path = _state_path()
+    with open(path, "w") as f:
+        json.dump({"gated_channel_ids": "426286617595215872"}, f)
+    cfg, _ = bot.load_state(path)
+    assert cfg["gated_channel_ids"] == bot.DEFAULT_CONFIG["gated_channel_ids"]
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):

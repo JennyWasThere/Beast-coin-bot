@@ -12,6 +12,7 @@ import aiohttp
 import discord
 import imagehash
 from discord.ext import tasks
+from discord.http import Route
 from dotenv import load_dotenv
 from PIL import Image
 
@@ -24,6 +25,7 @@ GUILD_ID = int(os.environ.get("GUILD_ID") or 0)  # the one server this bot serve
 CONFIG_PATH = os.environ.get("CONFIG_PATH", "config.json")  # settings and watched hashes; persists across restarts
 BAN_GRACE_SECONDS = 10  # the moderation bot gets this long to ban a user before the strike alert goes out
 THUMBNAIL_SIZE = 128  # phash shrinks every image to 32x32, so a small copy gives the same hash
+MIN_MESSAGES = 100  # a user needs more than this many messages in the server to post in a gated channel
 
 DEFAULT_CONFIG = {
     "sweep_interval_minutes": 10,  # how long a tracked entry survives; also the cleanup sweep interval, both adjustable via slash commands
@@ -32,6 +34,7 @@ DEFAULT_CONFIG = {
     "mod_channel_id": 0,
     "bot_log_channel_id": 0,
     "ban_log_channel_id": 0,
+    "gated_channel_ids": [426286617595215872],  # only users with more than MIN_MESSAGES can post here
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -56,6 +59,10 @@ def load_state(config_path):
         if not isinstance(config[key], int) or config[key] < minimum:
             log.warning("Ignoring %s=%r: must be an integer of at least %d", key, config[key], minimum)
             config[key] = DEFAULT_CONFIG[key]
+    gated = config["gated_channel_ids"]
+    if not isinstance(gated, list) or not all(isinstance(i, int) for i in gated):
+        log.warning("Ignoring gated_channel_ids=%r: must be a list of channel ids", gated)
+        config["gated_channel_ids"] = DEFAULT_CONFIG["gated_channel_ids"]
     hashes = []
     for value in saved_hashes if isinstance(saved_hashes, list) else []:
         try:
@@ -283,6 +290,29 @@ async def set_channel_command(
     await interaction.response.send_message(f"{kind} channel set to {channel.mention}.", ephemeral=True)
 
 
+@tree.command(name="gated-channel", description=f"Add, remove, or list channels where users need more than {MIN_MESSAGES} messages to post")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def gated_channel_command(
+    interaction: discord.Interaction, action: Literal["add", "remove", "list"], channel: discord.TextChannel = None
+):
+    ids = config["gated_channel_ids"]
+    if action == "list":
+        text = ", ".join(f"<#{i}>" for i in ids) or "none"
+        await interaction.response.send_message(f"Gated channels: {text}", ephemeral=True)
+        return
+    if channel is None:
+        await interaction.response.send_message(f"Pick a channel to {action}.", ephemeral=True)
+        return
+    # Build a new list. The default list must not change.
+    if action == "add":
+        config["gated_channel_ids"] = ids + [channel.id] if channel.id not in ids else ids
+    else:
+        config["gated_channel_ids"] = [i for i in ids if i != channel.id]
+    save_state(CONFIG_PATH, config, known_hashes)
+    reply = f"Added {channel.mention}. I need Manage Messages there." if action == "add" else f"Removed {channel.mention}."
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
 @tree.command(name="hash-image", description="Add the images in a linked message to the watch list")
 @discord.app_commands.default_permissions(manage_guild=True)
 async def hash_image_command(interaction: discord.Interaction, message_link: str):
@@ -404,6 +434,51 @@ async def handle_strike_limit(message, record):
         record.alerted = False
 
 
+trusted_users = set()  # users already over MIN_MESSAGES; their count only grows, so skip the search next time
+
+
+async def count_user_messages(guild_id, user_id):
+    """Return how many messages user_id has in the server, or None if Discord cannot tell.
+    The search endpoint is in Discord's preview API. It needs the Message Content intent."""
+    route = Route("GET", "/guilds/{guild_id}/messages/search", guild_id=guild_id)
+    try:
+        data = await bot.http.request(route, params={"author_id": user_id, "include_nsfw": "true", "limit": 1})
+    except discord.HTTPException:
+        log.exception("Message search failed for user %s", user_id)
+        return None
+    return data.get("total_results")  # missing on a 202: the search index is not ready yet
+
+
+async def gate_low_activity_post(message):
+    """Remove a gated-channel post from a user with too few messages. Returns True if the bot removed it."""
+    if message.author.id in trusted_users:
+        return False
+    count = await count_user_messages(message.guild.id, message.author.id)
+    if count is None:
+        return False  # the bot cannot count; let the post stay
+    if count > MIN_MESSAGES:
+        trusted_users.add(message.author.id)
+        return False
+
+    if not await forward_to(message, config["mod_channel_id"], "Mod"):
+        log.warning("Could not forward the gated post from %s to the Mod channel", message.author)
+    try:
+        await message.delete()
+    except discord.NotFound:
+        pass  # someone else deleted it first
+    except discord.HTTPException:
+        log.exception("Could not delete the gated post from %s in %s", message.author, message.channel)
+        return False
+    try:
+        await message.channel.send(
+            f"{message.author.mention}, you can't post in this channel until you participate in the server more.",
+            allowed_mentions=discord.AllowedMentions(users=[message.author]),
+        )
+    except discord.HTTPException:
+        log.exception("Could not notify %s in %s", message.author, message.channel)
+    return True
+
+
 @bot.event
 async def on_message(message):
     if message.guild is None or message.guild.id != GUILD_ID:
@@ -412,6 +487,9 @@ async def on_message(message):
     if message.author.bot:
         if message.channel.id == config["bot_log_channel_id"] and is_honeypot_ban_notice(message):
             await forward_to(message, config["ban_log_channel_id"], "Ban log")
+        return
+
+    if message.channel.id in config["gated_channel_ids"] and await gate_low_activity_post(message):
         return
 
     record = None
