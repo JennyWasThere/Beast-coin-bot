@@ -9,8 +9,7 @@ The bot also watches for honeypot bans. When the moderation bot posts a ban
 notice for a honeypot trigger, this bot forwards that notice to a ban log
 channel.
 
-The bot does not delete messages. The bot does not ban users. The bot only
-flags repeat offenders and forwards ban notices for review.
+The bot can delete posts in gated channels. The bot does not ban users.
 
 ## How it works
 
@@ -23,8 +22,8 @@ flags repeat offenders and forwards ban notices for review.
 - A repost of a matching image counts as a strike for that user.
 - After a user reaches the strike limit, the bot forwards their message to
   the mod channel.
-- Strike history is temporary. A user's record resets after a set time (the
-  "sweep interval").
+- At each sweep, the bot removes records older than the sweep interval.
+  A record can stay for up to two intervals.
 
 ### Watched images
 
@@ -40,17 +39,65 @@ flags repeat offenders and forwards ban notices for review.
 
 - The bot watches the bot log channel for moderation-bot messages.
 - When a message embed contains the phrase "Triggered honeypot channel,"
-  the bot forwards it to the ban log channel.
+  the bot forwards it to the ban log channel. The bot adds no alert.
+
+### Gated channels
+
+The bot checks the number of messages from the user in the server.
+By default, the user needs more than 100 messages.
+The bot remembers users who pass the check until a restart or a limit change.
+
+If the count is too low, the bot tries to forward the post to the moderators.
+Then the bot tries to delete the post. Give the bot Manage Messages in each gated channel.
+
+If Discord gives no count, the bot waits two seconds. Then it tries again.
+If the second check fails, the bot keeps the post. It sends a link to the mod channel.
+Set the mod channel before you use this feature.
+
+## Alerts
+
+Give the bot Embed Links in the mod and bot log channels.
+Run `/test-permissions` to check these permissions.
+
+For the mod channel, the bot sends an alert first. Then it forwards the original message below the alert.
+If the original message is missing, the bot adds a note to the alert.
+
+- Red alerts show image spam.
+- Orange alerts show new matches from the watch list.
+- Yellow alerts show posts from users with too few messages.
+  The bot updates the alert after it tries to remove the post.
+- Blue alerts show a failed count check.
+
+For image spam, the duration starts at the first image post in the record.
+It ends at the last image post in the record.
+The bot sends a separate activity report to the bot log when it clears the record.
 
 ## Commands
 
+The bot shows each command reply only to the person who ran the command.
+Green shows a successful change or a passed check.
+Red shows an error or a failed check.
+Blue shows information. The bot also uses blue when no change is necessary.
+
+
+By default, all commands except `/about` require Manage Server.
+
+- `/status` shows the run time, record counts, and limits.
+- `/settings` shows all limits and channels.
+- `/strikes user` shows the strike count and up to 10 recent image posts.
+- `/reset-strikes user` clears one user's record. This includes watch alerts.
+- `/list-hashes` shows the hashes on the watch list.
+- `/remove-hash image_hash` removes one exact hash. Copy it from `/list-hashes`.
+- `/test-permissions` checks channel permissions. It sends no test posts.
+- `/gated-channel` adds, removes, or lists gated channels.
+- `/set-min-messages count` sets the limit for all gated channels.
+  For example, set 100 to require at least 101 messages.
 - `/about`: link to this repo.
 - `/purge`: clear all tracked users now.
 - `/set-threshold kind:strike`: set how many matching posts trigger an alert.
 - `/set-threshold kind:hash`: set how similar two images must be to count as a
   match.
-- `/set-sweep-interval`: set how long (in minutes) the bot keeps a user's
-  strike history.
+- `/set-sweep-interval` sets the time in minutes between sweeps.
 - `/set-channel kind:mod`: set where flagged messages get forwarded.
 - `/set-channel kind:bot_log`: set where the bot's internal logs get
   mirrored, and where the bot watches for honeypot ban notices.
@@ -58,9 +105,6 @@ flags repeat offenders and forwards ban notices for review.
 - `/hash-image`: add the images in a message from this server to the watch
   list.
 - `/clear-hashes`: wipe every watched image hash.
-
-The `set-*`, `hash-image`, `clear-hashes`, and `purge` commands require the
-"Manage Server" permission.
 
 ## Setup
 

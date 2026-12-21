@@ -25,16 +25,19 @@ GUILD_ID = int(os.environ.get("GUILD_ID") or 0)  # the one server this bot serve
 CONFIG_PATH = os.environ.get("CONFIG_PATH", "config.json")  # settings and watched hashes; persists across restarts
 BAN_GRACE_SECONDS = 10  # the moderation bot gets this long to ban a user before the strike alert goes out
 THUMBNAIL_SIZE = 128  # phash shrinks every image to 32x32, so a small copy gives the same hash
-MIN_MESSAGES = 100  # a user needs more than this many messages in the server to post in a gated channel
+MIN_MESSAGES = 100
+
+STARTED_AT = datetime.now(timezone.utc)
 
 DEFAULT_CONFIG = {
+    "min_messages": MIN_MESSAGES,
     "sweep_interval_minutes": 10,  # how long a tracked entry survives; also the cleanup sweep interval, both adjustable via slash commands
     "strike_limit": 12,
     "hash_threshold": 5,
     "mod_channel_id": 0,
     "bot_log_channel_id": 0,
     "ban_log_channel_id": 0,
-    "gated_channel_ids": [426286617595215872],  # only users with more than MIN_MESSAGES can post here
+    "gated_channel_ids": [426286617595215872],
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -55,7 +58,7 @@ def load_state(config_path):
         data = {}
     saved_hashes = data.pop("watched_hashes", [])
     config = {**DEFAULT_CONFIG, **data}
-    for key, minimum in (("sweep_interval_minutes", 1), ("strike_limit", 1), ("hash_threshold", 0)):
+    for key, minimum in (("min_messages", 0), ("sweep_interval_minutes", 1), ("strike_limit", 1), ("hash_threshold", 0)):
         if not isinstance(config[key], int) or config[key] < minimum:
             log.warning("Ignoring %s=%r: must be an integer of at least %d", key, config[key], minimum)
             config[key] = DEFAULT_CONFIG[key]
@@ -112,6 +115,7 @@ class UserRecord:
     strikes: int = 0
     alerted: bool = False
     activity: list = field(default_factory=list)  # one (channel name, time) pair per message
+    channel_ids: set = field(default_factory=set)
     hash_alerts: set = field(default_factory=set)  # watched hashes already reported for this user
 
 
@@ -195,7 +199,12 @@ async def report_expired_activity(records):
         if record.strikes < config["strike_limit"]:
             continue
         try:
-            await channel.send(format_activity_report(record)[:2000])
+            embed = discord.Embed(
+                title="Image activity", color=discord.Color.blue(),
+                description=f"**Strikes** · {record.strikes}\n**Channels** · {len(record.channel_ids)}\n\n"
+                            + format_activity_report(record)[:3900],
+            )
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             log.exception("Failed to send activity report to bot log channel")
 
@@ -244,40 +253,199 @@ async def on_guild_join(guild):
     await leave_if_foreign(guild)
 
 
-@tree.command(name="about", description="Get the link to this bot's source code")
+INFO = discord.Color.blue()
+SUCCESS = discord.Color.green()
+ERROR = discord.Color.red()
+
+
+async def reply_to_command(interaction, text, color=INFO, *, followup=False):
+    title = interaction.command.name.replace("-", " ").capitalize()
+    embed = discord.Embed(title=title, description=text, color=color)
+    send = interaction.followup.send if followup else interaction.response.send_message
+    await send(embed=embed, ephemeral=True)
+
+
+@tree.command(name="about", description="Show the source code link")
 async def about_command(interaction: discord.Interaction):
-    await interaction.response.send_message("https://github.com/JennyWasThere/Beast-coin-bot", ephemeral=True)
+    await reply_to_command(interaction, "**Source code** · [Beast Coin Bot](https://github.com/JennyWasThere/Beast-coin-bot)")
 
 
-@tree.command(name="purge", description="Manually purge all tracked users now")
+async def send_report(interaction, lines, color=INFO):
+    """Split long reports at line breaks."""
+    page = ""
+    followup = False
+    for line in lines:
+        if len(page) + len(line) + 1 > 2000:
+            await reply_to_command(interaction, page.strip(), color, followup=followup)
+            followup = True
+            page = ""
+        page += line + "\n"
+    await reply_to_command(interaction, page.strip(), color, followup=followup)
+
+
+def settings_lines():
+    lines = [
+        f"**Strike limit** · {config['strike_limit']}",
+        f"**Hash threshold** · {config['hash_threshold']}",
+        f"**Sweep interval** · {config['sweep_interval_minutes']} min",
+        f"**Messages required** · {config['min_messages'] + 1}",
+        "",
+    ]
+    for kind in ("mod", "bot_log", "ban_log"):
+        channel_id = config[f"{kind}_channel_id"]
+        channel = f"<#{channel_id}>" if channel_id else "Not set"
+        lines.append(f"**{kind.replace('_', ' ').capitalize()}** · {channel}")
+    return lines
+
+
+@tree.command(name="status", description="Show the run time, user count, watch list size, and limits")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def status_command(interaction: discord.Interaction):
+    uptime = datetime.now(timezone.utc) - STARTED_AT
+    await send_report(interaction, [
+        f"**Run time** · {str(uptime).split('.')[0]}",
+        f"**Tracked users** · {len(tracked_users)}",
+        f"**Watched images** · {len(known_hashes)}",
+        f"**Gated channels** · {len(config['gated_channel_ids'])}",
+        "",
+        *settings_lines(),
+    ])
+
+
+@tree.command(name="settings", description="Show all limits and channels")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def settings_command(interaction: discord.Interaction):
+    lines = settings_lines()
+    lines.extend(["", "**Gated channels**"])
+    lines.extend([f"<#{i}>" for i in config["gated_channel_ids"]] or ["None"])
+    await send_report(interaction, lines)
+
+
+@tree.command(name="strikes", description="Show the strikes and recent image posts for one user")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def strikes_command(interaction: discord.Interaction, user: discord.User):
+    record = tracked_users.get(user.id)
+    if not record:
+        await reply_to_command(interaction, f"**User** · {user.mention}\n\nI have no record for this user.")
+        return
+    lines = [
+        f"**User** · {user.mention}",
+        f"**Strikes** · {record.strikes} / {config['strike_limit']}",
+        f"**Image posts** · {len(record.activity)}",
+        "",
+        "**Recent posts**",
+    ]
+    lines.extend(f"#{name} <t:{int(time.timestamp())}:R>" for name, time in record.activity[-10:])
+    await send_report(interaction, lines)
+
+
+@tree.command(name="reset-strikes", description="Clear the image history and strikes for one user")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def reset_strikes_command(interaction: discord.Interaction, user: discord.User):
+    record = tracked_users.pop(user.id, None)
+    if not record:
+        await reply_to_command(interaction, f"**User** · {user.mention}\n\nI have no record for this user.")
+        return
+    record.alerted = False
+    await reply_to_command(interaction, f"I cleared the record.\n\n**User** · {user.mention}", SUCCESS)
+
+
+@tree.command(name="list-hashes", description="Show the image hashes on the watch list")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def list_hashes_command(interaction: discord.Interaction):
+    if not known_hashes:
+        await reply_to_command(interaction, "**Watch list** · Empty")
+        return
+    lines = [f"**Watched images** · {len(known_hashes)}", ""]
+    lines.extend(f"`{h}`" for h in known_hashes)
+    await send_report(interaction, lines)
+
+
+@tree.command(name="remove-hash", description="Remove one exact hash from the watch list")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def remove_hash_command(interaction: discord.Interaction, image_hash: str):
+    value = image_hash.strip().lower()
+    for watched in known_hashes:
+        if str(watched) == value:
+            known_hashes.remove(watched)
+            for record in tracked_users.values():
+                record.hash_alerts.discard(watched)
+            save_state(CONFIG_PATH, config, known_hashes)
+            await reply_to_command(interaction, f"I removed the hash.\n\n**Hash** · `{value}`", SUCCESS)
+            return
+    await reply_to_command(interaction, "I cannot find this hash.\n\n**Next step** · Use /list-hashes.", ERROR)
+
+
+@tree.command(name="set-min-messages", description="Set the message limit for gated channels")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def set_min_messages_command(interaction: discord.Interaction, count: discord.app_commands.Range[int, 0]):
+    config["min_messages"] = count
+    trusted_users.clear()
+    save_state(CONFIG_PATH, config, known_hashes)
+    await reply_to_command(interaction, f"I set the limit for gated channels.\n\n**Messages required** · {count + 1}", SUCCESS)
+
+
+@tree.command(name="test-permissions", description="Check my permissions in the channels you set")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def test_permissions_command(interaction: discord.Interaction):
+    checks = [
+        ("Mod", config["mod_channel_id"], ["embed_links"]),
+        ("Bot log", config["bot_log_channel_id"], ["read_message_history", "embed_links"]),
+        ("Ban log", config["ban_log_channel_id"], []),
+    ]
+    checks.extend(("Gate", i, ["manage_messages", "read_message_history"]) for i in config["gated_channel_ids"])
+    lines = []
+    color = SUCCESS
+    for label, channel_id, extra in checks:
+        channel = interaction.guild.get_channel(channel_id)
+        if not channel:
+            color = ERROR
+            result = f"Channel {channel_id} is missing." if channel_id else "No channel set."
+            lines.append(f"**{label}** · {result}")
+            continue
+        permissions = channel.permissions_for(interaction.guild.me)
+        required = ["view_channel", "send_messages", *extra]
+        missing = [key.replace("_", " ") for key in required if not getattr(permissions, key)]
+        if missing:
+            color = ERROR
+        result = "Missing " + ", ".join(missing) if missing else "OK"
+        lines.append(f"**{label}** · {channel.mention} · {result}")
+    await send_report(interaction, lines, color)
+
+
+@tree.command(name="purge", description="Clear all user records")
 @discord.app_commands.default_permissions(manage_guild=True)
 async def purge_command(interaction: discord.Interaction):
     removed = list(tracked_users.values())
     tracked_users.clear()
-    await interaction.response.send_message(f"Purged {len(removed)} tracked user(s).", ephemeral=True)
+    if not removed:
+        await reply_to_command(interaction, "**User records** · None")
+        return
+    await reply_to_command(interaction, f"I cleared all user records.\n\n**Records removed** · {len(removed)}", SUCCESS)
     await report_expired_activity(removed)
 
 
-@tree.command(name="set-threshold", description="Set how many strikes trigger an alert, or how close two images must be to match")
+@tree.command(name="set-threshold", description="Set the strike limit or the hash threshold")
 @discord.app_commands.default_permissions(manage_guild=True)
 async def set_threshold_command(
     interaction: discord.Interaction, kind: Literal["strike", "hash"], threshold: discord.app_commands.Range[int, 0]
 ):
     if kind == "strike" and threshold < 1:  # a strike limit of 0 alerts on every image
-        await interaction.response.send_message("Strike threshold must be at least 1.", ephemeral=True)
+        await reply_to_command(interaction, f"Enter a strike limit of at least 1.\n\n**Value** · {threshold}", ERROR)
         return
     config["strike_limit" if kind == "strike" else "hash_threshold"] = threshold
     save_state(CONFIG_PATH, config, known_hashes)
-    await interaction.response.send_message(f"{kind.capitalize()} threshold set to {threshold}.", ephemeral=True)
+    label = "Strike limit" if kind == "strike" else "Hash threshold"
+    await reply_to_command(interaction, f"I saved the setting.\n\n**{label}** · {threshold}", SUCCESS)
 
 
-@tree.command(name="set-sweep-interval", description="Set how often (in minutes) stale tracked users are purged")
+@tree.command(name="set-sweep-interval", description="Set the time in minutes between sweeps")
 @discord.app_commands.default_permissions(manage_guild=True)
 async def set_sweep_interval_command(interaction: discord.Interaction, minutes: discord.app_commands.Range[int, 1]):
     config["sweep_interval_minutes"] = minutes
     save_state(CONFIG_PATH, config, known_hashes)
     cleanup_tracked_hashes.change_interval(minutes=minutes)
-    await interaction.response.send_message(f"Sweep interval set to {minutes} minute(s).", ephemeral=True)
+    await reply_to_command(interaction, f"I saved the setting.\n\n**Sweep interval** · {minutes} min", SUCCESS)
 
 
 @tree.command(name="set-channel", description="Set the mod, bot log, or ban log channel")
@@ -287,30 +455,35 @@ async def set_channel_command(
 ):
     config[f"{kind}_channel_id"] = channel.id
     save_state(CONFIG_PATH, config, known_hashes)
-    await interaction.response.send_message(f"{kind} channel set to {channel.mention}.", ephemeral=True)
+    await reply_to_command(interaction, f"I saved the channel.\n\n**{kind.replace('_', ' ').capitalize()}** · {channel.mention}", SUCCESS)
 
 
-@tree.command(name="gated-channel", description=f"Add, remove, or list channels where users need more than {MIN_MESSAGES} messages to post")
+@tree.command(name="gated-channel", description="Add, remove, or list gated channels")
 @discord.app_commands.default_permissions(manage_guild=True)
 async def gated_channel_command(
     interaction: discord.Interaction, action: Literal["add", "remove", "list"], channel: discord.TextChannel = None
 ):
     ids = config["gated_channel_ids"]
     if action == "list":
-        text = ", ".join(f"<#{i}>" for i in ids) or "none"
-        await interaction.response.send_message(f"Gated channels: {text}", ephemeral=True)
+        await send_report(interaction, [f"**Gated channels** · {len(ids)}", ""] + [f"<#{i}>" for i in ids])
         return
     if channel is None:
-        await interaction.response.send_message(f"Pick a channel to {action}.", ephemeral=True)
+        await reply_to_command(interaction, f"Select a channel.\n\n**Action** · {action}", ERROR)
+        return
+    if action == "add" and channel.id in ids:
+        await reply_to_command(interaction, f"**Channel** · {channel.mention}\n\nThis channel is already on the list.")
+        return
+    if action == "remove" and channel.id not in ids:
+        await reply_to_command(interaction, f"**Channel** · {channel.mention}\n\nThis channel is not on the list.")
         return
     # Build a new list. The default list must not change.
     if action == "add":
-        config["gated_channel_ids"] = ids + [channel.id] if channel.id not in ids else ids
+        config["gated_channel_ids"] = ids + [channel.id]
     else:
         config["gated_channel_ids"] = [i for i in ids if i != channel.id]
     save_state(CONFIG_PATH, config, known_hashes)
-    reply = f"Added {channel.mention}. I need Manage Messages there." if action == "add" else f"Removed {channel.mention}."
-    await interaction.response.send_message(reply, ephemeral=True)
+    reply = "I added the channel. I need Manage Messages there." if action == "add" else "I removed the channel."
+    await reply_to_command(interaction, f"{reply}\n\n**Channel** · {channel.mention}", SUCCESS)
 
 
 @tree.command(name="hash-image", description="Add the images in a linked message to the watch list")
@@ -318,7 +491,7 @@ async def gated_channel_command(
 async def hash_image_command(interaction: discord.Interaction, message_link: str):
     parsed = parse_message_link(message_link)
     if parsed is None:
-        await interaction.response.send_message("Provide a message link (Discord's Copy Message Link).", ephemeral=True)
+        await reply_to_command(interaction, "Enter a message link.\n\n**Next step** · Select Copy Message Link in Discord.", ERROR)
         return
     channel_id, message_id = parsed
     await interaction.response.defer(ephemeral=True)
@@ -326,25 +499,30 @@ async def hash_image_command(interaction: discord.Interaction, message_link: str
         channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
         message = await channel.fetch_message(message_id)
     except discord.HTTPException:
-        await interaction.followup.send("I could not read that message. Check the link and my channel permissions.", ephemeral=True)
+        await reply_to_command(interaction, "I could not read the message.\n\n**Next step** · Check the link. Check my channel permissions.", ERROR, followup=True)
         return
     if message.guild is None or message.guild.id != interaction.guild_id:
-        await interaction.followup.send("That link is from another server.", ephemeral=True)
+        await reply_to_command(interaction, "That link is from another server.\n\n**Next step** · Use a link from this server.", ERROR, followup=True)
         return
     added = await add_message_hashes(message)
     save_state(CONFIG_PATH, config, known_hashes)
-    await interaction.followup.send(f"Added {added} new image hash(es)." if added else "No new images to add.", ephemeral=True)
+    result = "I updated the watch list." if added else "I found no new images."
+    await reply_to_command(interaction, f"{result}\n\n**Hashes added** · {added}",
+                           SUCCESS if added else INFO, followup=True)
 
 
-@tree.command(name="clear-hashes", description="Wipe every image hash from the watch list")
+@tree.command(name="clear-hashes", description="Clear the watch list")
 @discord.app_commands.default_permissions(manage_guild=True)
 async def clear_hashes_command(interaction: discord.Interaction):
     count = len(known_hashes)
+    if not count:
+        await reply_to_command(interaction, "**Watch list** · Empty")
+        return
     known_hashes.clear()
     for record in tracked_users.values():
         record.hash_alerts.clear()
     save_state(CONFIG_PATH, config, known_hashes)
-    await interaction.response.send_message(f"Cleared {count} watched image hash(es).", ephemeral=True)
+    await reply_to_command(interaction, f"I cleared the watch list.\n\n**Hashes removed** · {count}", SUCCESS)
 
 
 def is_honeypot_ban_notice(message):
@@ -373,20 +551,48 @@ async def forward_to(message, channel_id, label):
         return False
 
 
-async def send_fallback_alert(message):
-    """Send a text alert when the offending message is deleted and cannot be forwarded."""
-    channel = bot.get_channel(config["mod_channel_id"])
+alert_lock = asyncio.Lock()
+
+
+async def send_alert(message, embed, *, link=True):
+    """Send the alert first. Keep each pair of messages together."""
+    channel_id = config["mod_channel_id"]
+    channel = bot.get_channel(channel_id)
     if not channel:
-        return False
+        log.warning("I cannot find the alert channel %s.", channel_id)
+        return None, False
+    description = embed.description
+    if link:
+        embed.description += f"\n\n[View message]({message.jump_url})"
+    async with alert_lock:
+        sent = None
+        try:
+            sent = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.exception("I could not send the alert to channel %s.", channel_id)
+        result = await forward_to(message, channel_id, "Mod")
+        if not result:
+            embed.set_footer(text="The original message is unavailable." if result is None
+                             else "I could not forward the original message.")
+            if result is None:
+                embed.description = description
+            if sent:
+                await update_alert(sent, embed)
+            else:
+                try:
+                    await channel.send(f"**{embed.title}**\n{embed.description}\n{embed.footer.text}",
+                                       allowed_mentions=discord.AllowedMentions.none())
+                    return None, result is None
+                except discord.HTTPException:
+                    log.exception("I could not send the text alert.")
+        return sent, bool(result or (result is None and sent))
+
+
+async def update_alert(sent, embed):
     try:
-        await channel.send(
-            f"{message.author} (id {message.author.id}) hit the strike limit in {message.channel.mention}, "
-            "but their message was deleted before I could forward it."
-        )
-        return True
+        await sent.edit(embed=embed)
     except discord.HTTPException:
-        log.exception("Failed to send fallback strike alert to Mod channel")
-        return False
+        log.exception("I could not update the alert.")
 
 
 async def add_message_hashes(message):
@@ -401,13 +607,21 @@ async def add_message_hashes(message):
     return added
 
 
-async def handle_watch_hit(message, record, known_hash):
+async def handle_watch_hit(message, record, matches):
     """Alert the mod channel once per user per watched image."""
-    if known_hash in record.hash_alerts:
+    new = matches - record.hash_alerts
+    if not new:
         return
-    record.hash_alerts.add(known_hash)
-    if not await forward_to(message, config["mod_channel_id"], "Mod"):
-        record.hash_alerts.discard(known_hash)  # forward failed; let the next repost retry
+    record.hash_alerts.update(new)
+    hashes = ", ".join(f"`{h}`" for h in sorted(map(str, new)))
+    embed = discord.Embed(
+        title="Watched image detected", color=discord.Color.orange(),
+        description=f"{message.author.mention} posted an image from the watch list.\n\n"
+                    f"**Channel** · {message.channel.mention}\n**New matches** · {len(new)}\n**Hashes** · {hashes}",
+    )
+    _, delivered = await send_alert(message, embed)
+    if not delivered:
+        record.hash_alerts.difference_update(new)
 
 
 async def handle_strike_limit(message, record):
@@ -417,6 +631,8 @@ async def handle_strike_limit(message, record):
 
     try:
         await asyncio.sleep(BAN_GRACE_SECONDS)
+        if not record.alerted:
+            return
 
         try:
             await message.guild.fetch_member(message.author.id)
@@ -424,17 +640,24 @@ async def handle_strike_limit(message, record):
             record.alerted = False  # if they rejoin and spam again, we should still catch it
             return
 
-        result = await forward_to(message, config["mod_channel_id"], "Mod")
-        if result is None:
-            result = await send_fallback_alert(message)  # message is gone; alert by user instead
-        if not result:
+        times = [time for _, time in record.activity]
+        duration = int((max(times) - min(times)).total_seconds()) if times else 0
+        minutes, seconds = divmod(duration, 60)
+        embed = discord.Embed(
+            title="Image spam", color=discord.Color.red(),
+            description=f"{message.author.mention} reached the strike limit.\n\n"
+                        f"**Strikes** · {record.strikes} / {config['strike_limit']}\n"
+                        f"**Channels** · {len(record.channel_ids)}\n**Duration** · {minutes} min {seconds} s",
+        )
+        _, delivered = await send_alert(message, embed)
+        if not delivered:
             record.alerted = False
     except Exception:
         log.exception("Alert flow failed for %s; will retry on next qualifying message", message.author)
         record.alerted = False
 
 
-trusted_users = set()  # users already over MIN_MESSAGES; their count only grows, so skip the search next time
+trusted_users = set()
 
 
 async def count_user_messages(guild_id, user_id):
@@ -443,7 +666,7 @@ async def count_user_messages(guild_id, user_id):
     route = Route("GET", "/guilds/{guild_id}/messages/search", guild_id=guild_id)
     try:
         data = await bot.http.request(route, params={"author_id": user_id, "include_nsfw": "true", "limit": 1})
-    except discord.HTTPException:
+    except (discord.HTTPException, aiohttp.ClientError, OSError):
         log.exception("Message search failed for user %s", user_id)
         return None
     return data.get("total_results")  # missing on a 202: the search index is not ready yet
@@ -455,33 +678,45 @@ async def gate_low_activity_post(message):
         return False
     count = await count_user_messages(message.guild.id, message.author.id)
     if count is None:
-        return False  # the bot cannot count; let the post stay
-    if count > MIN_MESSAGES:
+        await asyncio.sleep(2)
+        count = await count_user_messages(message.guild.id, message.author.id)
+    if count is None:
+        log.warning("I could not check the message count for user %s.", message.author.id)
+        embed = discord.Embed(
+            title="Message count unavailable", color=discord.Color.blue(),
+            description=f"I could not check the message count for {message.author.mention} after two attempts.\n\n"
+                        f"**Channel** · {message.channel.mention}\n**Action** · I kept the post.",
+        )
+        await send_alert(message, embed)
+        return False
+    minimum = config["min_messages"]
+    if count > minimum:
         trusted_users.add(message.author.id)
         return False
 
-    mod_channel = bot.get_channel(config["mod_channel_id"])
-    if mod_channel:  # forward_to logs a missing channel
-        try:
-            await mod_channel.send(
-                f"{message.author.mention} posted recruitment in {message.channel.mention} without the required "
-                f"message threshold ({count} messages, needs more than {MIN_MESSAGES}). The bot deleted this post:",
-                allowed_mentions=discord.AllowedMentions.none(),  # name the user; do not ping them
-            )
-        except discord.HTTPException:
-            log.exception("Could not explain the gated post from %s in the Mod channel", message.author)
-    if not await forward_to(message, config["mod_channel_id"], "Mod"):
-        log.warning("Could not forward the gated post from %s to the Mod channel", message.author)
+    embed = discord.Embed(
+        title="Gated post", color=discord.Color.gold(),
+        description=f"{message.author.mention} has too few messages to post here.\n\n"
+                    f"**Channel** · {message.channel.mention}\n**Message count** · {count}\n**Required** · {minimum + 1}",
+    )
+    sent, _ = await send_alert(message, embed, link=False)
     try:
         await message.delete()
+        embed.title = "Post removed"
     except discord.NotFound:
-        pass  # someone else deleted it first
+        embed.title = "Post already removed"
     except discord.HTTPException:
         log.exception("Could not delete the gated post from %s in %s", message.author, message.channel)
+        if sent:
+            embed.title = "I could not remove the post"
+            embed.description += f"\n\n[View message]({message.jump_url})"
+            await update_alert(sent, embed)
         return False
+    if sent:
+        await update_alert(sent, embed)
     try:
         await message.channel.send(
-            f"{message.author.mention}, you can't post in this channel until you participate in the server more.",
+            f"{message.author.mention}, you need at least {minimum + 1} messages to post here.",
             allowed_mentions=discord.AllowedMentions(users=[message.author]),
         )
     except discord.HTTPException:
@@ -503,21 +738,23 @@ async def on_message(message):
         return
 
     record = None
-    watch_hit = None
+    matches = set()
     for attachment in message.attachments:
         img_hash = await hash_attachment(attachment)
         if img_hash is None:
             continue
 
         record = track_hash(img_hash, str(message.author), message.author.id)
-        if watch_hit is None:
-            watch_hit = find_match(img_hash, known_hashes)
+        match = find_match(img_hash, known_hashes)
+        if match is not None:
+            matches.add(match)
 
     if record:
+        record.channel_ids.add(message.channel.id)
         record.activity.append((message.channel.name, message.created_at))
 
-    if watch_hit is not None:
-        await handle_watch_hit(message, record, watch_hit)
+    if matches:
+        await handle_watch_hit(message, record, matches)
 
     if record and record.strikes >= config["strike_limit"]:
         await handle_strike_limit(message, record)
